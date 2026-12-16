@@ -12,7 +12,10 @@
   [int]$PitchUp = 4000,
   # 防卡死：單次找寶箱的時間上限（秒，需小於「挑戰成功」後約 2–3 分的時限）、整支腳本的時間上限（分）
   [int]$NavTimeoutSec = 140,
-  [int]$MaxTotalMinutes = 30
+  [int]$MaxTotalMinutes = 30,
+  # 目標螢幕與 Agent 識別（用於同螢幕排隊交棒或雙螢幕並行）
+  [string]$Display = 'primary',
+  [string]$AgentId = ''
 )
 
 # 異象界域多輪自動刷：戰鬥 → 依畫面寶箱標記（粉紅角菱形＋Nm）自動找寶箱 → 領紀念品 → 再次挑戰。
@@ -30,6 +33,8 @@ $script:LastStamina = -1   # 上一輪領獎後讀到的剩餘本性像素（-1 
 $script:RepoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $script:HeartbeatFile = Join-Path $script:RepoRoot 'state\heartbeat_nte.json'
 $script:CurrentStep = 'init'
+$script:EffectiveAgentId = if ($AgentId) { $AgentId } else { "nte_farm_$PID" }
+$script:SessionLocked = $false
 function Write-Heartbeat([string]$step, [string]$status = 'running', [string]$detail = '') {
   $script:CurrentStep = $step
   Write-CUHeartbeat $script:HeartbeatFile 'nte/farm_domain.ps1' $script:StartTime $step $status $detail
@@ -37,9 +42,9 @@ function Write-Heartbeat([string]$step, [string]$status = 'running', [string]$de
 Write-Heartbeat 'startup' 'running'
 
 function Invoke-CU([string[]]$Batch) {
-  # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試與緊急中止偵測
+  # 直接在本程序呼叫 client（每次 ~50 ms），攜帶 -AgentId/-Display 並支援 daemon 重啟退避重試與緊急中止偵測
   try {
-    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2)
+    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $script:EffectiveAgentId $Display)
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
     return "ERROR: $($_.Exception.Message)"
@@ -50,7 +55,11 @@ function Invoke-CU([string[]]$Batch) {
 function Exit-Script([int]$code, [string]$status) {
   $st = if ($code -eq 0) { 'done' } elseif ($code -eq 9) { 'aborted' } else { 'error' }
   Write-Heartbeat 'exit' $st "code=$code $status"
-  if ($code -ne 0 -and $code -ne 9) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  if ($code -ne 0 -and $code -ne 9 -and $script:SessionLocked) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  if ($script:SessionLocked) {
+    Exit-CUScriptSession $runner $script:EffectiveAgentId $Display
+    $script:SessionLocked = $false
+  }
   Write-Host "RESULT: $status"
   exit $code
 }
@@ -59,6 +68,24 @@ function Assert-Healthy {
   if (Test-CUAborted $script:RepoRoot) { Exit-Script 9 'ABORTED_BY_USER' }
   if (-not (Get-Process -Name $script:GameProc -ErrorAction SilentlyContinue)) { Exit-Script 3 'GAME_NOT_RUNNING' }
   if (((Get-Date) - $script:StartTime).TotalMinutes -gt $MaxTotalMinutes) { Exit-Script 5 "TOTAL_TIMEOUT (>$MaxTotalMinutes min)" }
+  if ($script:SessionLocked) { Renew-CUScriptSession $runner $script:EffectiveAgentId $Display 90 20 }
+}
+
+# 取得螢幕獨佔租約（同螢幕若有其他遊戲正在執行會自動排隊等待交棒，並切回異環視窗）
+trap {
+  if ($script:SessionLocked) {
+    Exit-CUScriptSession $runner $script:EffectiveAgentId $Display
+    $script:SessionLocked = $false
+  }
+  break
+}
+try {
+  $script:SessionLocked = Enter-CUScriptSession $runner $script:EffectiveAgentId $Display $script:GameProc $script:RepoRoot 90 ([int]($MaxTotalMinutes * 60)) {
+    param($msg) Write-Heartbeat 'waiting_lock' 'waiting_lock' $msg
+  }
+} catch {
+  if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+  Exit-Script 5 $_.Exception.Message
 }
 # 等比例轉向的擺盪偵測：方向連續反覆 3 次 → 增益 ×0.6（下限 0.3）
 $script:turnGain = 1.0; $script:lastTurnSign = 0; $script:turnFlips = 0
@@ -77,9 +104,15 @@ function Register-Turn([int]$u) {
 
 function Get-PrimaryRect {
   $out = Invoke-CU @("screen_size")
+  $targetIdx = if ($Display -match '^\d+$') { [int]$Display } else { -1 }
+  $wantSec = ($Display -ieq 'secondary')
   foreach ($ln in ($out -split "`n")) {
-    if ($ln -match '\[primary\]:\s*\((-?\d+),(-?\d+)\)-\((-?\d+),(-?\d+)\)') {
-      return @{ L = [int]$Matches[1]; T = [int]$Matches[2]; R = [int]$Matches[3]; B = [int]$Matches[4] }
+    if ($ln -match 'display\s+(\d+)\s+\S+(\s+\[primary\])?:\s*\((-?\d+),(-?\d+)\)-\((-?\d+),(-?\d+)\)') {
+      $idx = [int]$Matches[1]; $isPrim = [bool]$Matches[2]
+      $match = if ($targetIdx -ge 0) { $idx -eq $targetIdx } elseif ($wantSec) { -not $isPrim } else { $isPrim }
+      if ($match) {
+        return @{ L = [int]$Matches[3]; T = [int]$Matches[4]; R = [int]$Matches[5]; B = [int]$Matches[6] }
+      }
     }
   }
   return @{ L = 0; T = 0; R = 1920; B = 1080 }

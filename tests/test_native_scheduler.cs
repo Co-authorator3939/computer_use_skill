@@ -753,6 +753,43 @@ public class NativeSchedulerTestSuite {
       Assert(UserPreempt.WaitingCount == 0, "WaitingCount must return to 0 after exit");
     });
 
+    RunScenario(57, "Same-monitor multi-game handoff: WuWa holds display0 lease, NTE waits on conflict then acquires cleanly on release", delegate () {
+      string r1 = DaemonScheduler.AcquireDisplayLease("display0", "ww_farm_1001", 90);
+      Assert(r1.IndexOf("leased") >= 0, "WuWa acquires display0: " + r1);
+      DaemonScheduler.RecordFocus("display0", 1111, "ww_farm_1001");
+
+      // NTE tries to acquire display0 while WuWa is mid-farm -> blocked cleanly
+      bool conflict = false;
+      try { DaemonScheduler.AcquireDisplayLease("display0", "nte_farm_2002", 90); }
+      catch (InvalidOperationException ex) { conflict = ex.Message.IndexOf("DISPLAY_LEASE_CONFLICT") >= 0; }
+      Assert(conflict, "NTE must receive DISPLAY_LEASE_CONFLICT while WuWa holds display0");
+
+      // WuWa renews mid-run and still owns display0
+      DaemonScheduler.AcquireDisplayLease("display0", "ww_farm_1001", 90);
+      Assert(DaemonScheduler.CheckDisplayLease("display0", "ww_farm_1001") == null, "WuWa keeps ownership");
+      Assert(DaemonScheduler.CheckDisplayLease("display0", "nte_farm_2002") != null, "NTE still blocked before release");
+
+      // WuWa finishes and releases display0 -> NTE acquires immediately and records its own focus
+      DaemonScheduler.ReleaseDisplayLease("ww_farm_1001", "display0");
+      string r2 = DaemonScheduler.AcquireDisplayLease("display0", "nte_farm_2002", 90);
+      Assert(r2.IndexOf("leased") >= 0, "NTE acquires display0 after handoff: " + r2);
+      DaemonScheduler.RecordFocus("display0", 2222, "nte_farm_2002");
+      Assert(DaemonScheduler.GetLastFocus("display0", "nte_farm_2002") == 2222, "NTE focus recorded cleanly");
+    });
+
+    RunScenario(58, "Same-monitor intruder protection & crash recovery: un-leased commands blocked, TTL auto-expires on crash", delegate () {
+      DaemonScheduler.AcquireDisplayLease("display0", "ww_farm_1001", 1);
+      // Un-leased ad-hoc command (empty agentId) on primary display must be blocked
+      string err = DaemonScheduler.CheckDisplayLease("display0", "");
+      Assert(err != null && err.IndexOf("DISPLAY_LEASE_DENIED") >= 0, "un-leased intruder must be blocked");
+      // Meanwhile, display1 (second monitor) remains completely free for parallel execution
+      Assert(DaemonScheduler.CheckDisplayLease("display1", "hsr_agent") == null, "display1 must stay unblocked");
+      // Simulate WuWa crashing without calling Release -> TTL expires after 1s and NTE can acquire
+      Thread.Sleep(1150);
+      string r2 = DaemonScheduler.AcquireDisplayLease("display0", "nte_farm_2002", 90);
+      Assert(r2.IndexOf("leased") >= 0, "NTE recovers display0 after crashed script TTL expiry");
+    });
+
     Console.WriteLine(string.Format("\nSUMMARY: {0} passed, {1} failed (total {2})", _passed, _failed, _passed + _failed));
     return _failed == 0 ? 0 : 1;
   }

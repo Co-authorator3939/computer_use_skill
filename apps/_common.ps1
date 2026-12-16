@@ -2,7 +2,13 @@
 # Provides:
 #   - Test-CUAborted: checks state\abort_event.json for emergency user abort
 #   - Write-CUHeartbeat: atomic JSON heartbeat writer
-#   - Invoke-CUBatch: batch runner with immediate ABORTED_BY_USER detection and transient daemon-restart backoff retry
+#   - Enter-CUScriptSession / Renew-CUScriptSession / Exit-CUScriptSession:
+#       script-level atomic Display Lease locking with queue wait, auto-renew, and foreground handoff
+#       so multiple games can safely interleave/queue on the same monitor (or run in parallel across monitors)
+#   - Invoke-CUBatch: batch runner with -AgentId/-Display propagation, immediate ABORTED_BY_USER detection,
+#       and transient daemon-restart backoff retry
+
+$script:CU_LastLeaseRenew = [datetime]::MinValue
 
 function Test-CUAborted([string]$RepoRoot) {
   if (-not $RepoRoot) { return $false }
@@ -28,16 +34,109 @@ function Write-CUHeartbeat([string]$HeartbeatFile, [string]$ScriptName, [datetim
   } catch {}
 }
 
-function Invoke-CUBatch([string]$RunnerPath, [string[]]$Batch, [string]$RepoRoot = '', [int]$MaxRetries = 2) {
+function Enter-CUScriptSession(
+  [string]$RunnerPath,
+  [string]$AgentId,
+  [string]$Display = 'primary',
+  [string]$WindowQuery = '',
+  [string]$RepoRoot = '',
+  [int]$TtlSec = 90,
+  [int]$MaxWaitSec = 1800,
+  [scriptblock]$OnWaiting = $null
+) {
+  $deadline = (Get-Date).AddSeconds($MaxWaitSec)
+  $lastLog = [datetime]::MinValue
+  $qAgent = $AgentId -replace "'", "''"
+  $qDisp = $Display -replace "'", "''"
+  $leaseCmd = "__lease -Agent '$qAgent' -Display '$qDisp' -TtlSec $TtlSec"
+
+  while ($true) {
+    if ($RepoRoot -and (Test-CUAborted $RepoRoot)) {
+      throw 'ABORTED_BY_USER: emergency abort active while waiting for display lease'
+    }
+    try {
+      $out = & $RunnerPath -Batch $leaseCmd 2>&1
+      $text = ($out -join "`n")
+    } catch {
+      $text = "ERROR: $_"
+    }
+
+    if ($text -like '*ABORTED_BY_USER*') {
+      throw 'ABORTED_BY_USER: emergency abort triggered while acquiring display lease'
+    }
+    if ($text -notlike '*ERROR:*' -and $text -notlike '*DISPLAY_LEASE_CONFLICT*') {
+      $script:CU_LastLeaseRenew = Get-Date
+      if ($WindowQuery) {
+        $qWin = $WindowQuery -replace "'", "''"
+        try { $null = & $RunnerPath -AgentId $AgentId -Display $Display -Batch "activate -Text '$qWin'" 2>&1 } catch {}
+      }
+      return $true
+    }
+
+    if ((Get-Date) -ge $deadline) {
+      throw "DISPLAY_LEASE_WAIT_TIMEOUT: could not acquire display '$Display' lease within ${MaxWaitSec}s ($text)"
+    }
+    if ($OnWaiting) { try { & $OnWaiting $text } catch {} }
+    if (((Get-Date) - $lastLog).TotalSeconds -ge 15) {
+      $lastLog = Get-Date
+      Write-Host "  [lock] waiting for display '$Display' lease (another game/agent is active)..."
+    }
+    Start-Sleep -Milliseconds 1500
+  }
+}
+
+function Renew-CUScriptSession(
+  [string]$RunnerPath,
+  [string]$AgentId,
+  [string]$Display = 'primary',
+  [int]$TtlSec = 90,
+  [int]$MinIntervalSec = 20
+) {
+  if (-not $AgentId) { return }
+  if (((Get-Date) - $script:CU_LastLeaseRenew).TotalSeconds -lt $MinIntervalSec) { return }
+  $qAgent = $AgentId -replace "'", "''"
+  $qDisp = $Display -replace "'", "''"
+  try {
+    $null = & $RunnerPath -Batch "__lease -Agent '$qAgent' -Display '$qDisp' -TtlSec $TtlSec" 2>&1
+    $script:CU_LastLeaseRenew = Get-Date
+  } catch {}
+}
+
+function Exit-CUScriptSession(
+  [string]$RunnerPath,
+  [string]$AgentId,
+  [string]$Display = 'primary'
+) {
+  if (-not $AgentId) { return }
+  $qAgent = $AgentId -replace "'", "''"
+  $qDisp = $Display -replace "'", "''"
+  try { $null = & $RunnerPath -Batch "__release -Agent '$qAgent' -Display '$qDisp'" 2>&1 } catch {}
+}
+
+function Invoke-CUBatch(
+  [string]$RunnerPath,
+  [string[]]$Batch,
+  [string]$RepoRoot = '',
+  [int]$MaxRetries = 2,
+  [string]$AgentId = '',
+  [string]$Display = ''
+) {
   if ($RepoRoot -and (Test-CUAborted $RepoRoot)) {
     throw 'ABORTED_BY_USER: emergency abort active (see state\abort_event.json)'
   }
+
+  $callArgs = New-Object Collections.Generic.List[string]
+  if ($AgentId) { $callArgs.Add('-AgentId'); $callArgs.Add($AgentId) }
+  if ($Display) { $callArgs.Add('-Display'); $callArgs.Add($Display) }
+  $callArgs.Add('-Batch')
+  foreach ($b in $Batch) { $callArgs.Add($b) }
+  $argArr = $callArgs.ToArray()
 
   $attempt = 0
   while ($true) {
     $attempt++
     try {
-      $out = & $RunnerPath -Batch @Batch 2>&1
+      $out = & $RunnerPath @argArr 2>&1
       $text = ($out -join "`n")
     } catch {
       $text = "ERROR: $_"
