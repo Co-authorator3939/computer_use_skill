@@ -790,6 +790,49 @@ public class NativeSchedulerTestSuite {
       Assert(r2.IndexOf("leased") >= 0, "NTE recovers display0 after crashed script TTL expiry");
     });
 
+    RunScenario(59, "Acquiring User Lock mid-batch immediately triggers cursor+focus restore ONCE per preempt episode", delegate () {
+      int restoreCalls = 0;
+      var evt = new ManualResetEventSlim(false);
+      DaemonScheduler.OnPreemptRestoreCallback = delegate () {
+        Interlocked.Increment(ref restoreCalls);
+        evt.Set();
+      };
+      DaemonScheduler.SetPreBatchUserContext(new IntPtr(1234), -500, 300, true);
+
+      // First physical preempt fires immediate restore
+      UserPreempt.TriggerPreempt("keyboard");
+      Assert(evt.Wait(1000), "preempt restore must fire promptly when user acquires User Lock");
+      Assert(Volatile.Read(ref restoreCalls) == 1, "must fire once on first preempt");
+
+      // Additional mouse/key events during the same User Lock episode must NOT snap back repeatedly
+      UserPreempt.TriggerPreempt("mouse");
+      UserPreempt.TriggerPreempt("mouse");
+      Thread.Sleep(60);
+      Assert(Volatile.Read(ref restoreCalls) == 1, "must not repeatedly snap back during same lock episode");
+
+      // After lock expires and agent resumes, agent checkpoint (window+cursor) is restored before next batch step!
+      int agentResumeCalls = 0;
+      DaemonScheduler.OnAgentResumeRestoreCallback = delegate () { Interlocked.Increment(ref agentResumeCalls); };
+      UserPreempt.ResetForTest(); // simulate lock expired
+      evt.Reset();
+      DaemonScheduler.RefreshPreBatchUserContextOnResume();
+      Assert(Volatile.Read(ref agentResumeCalls) == 1, "agent checkpoint must be restored when batch resumes");
+      UserPreempt.TriggerPreempt("mouse");
+      Assert(evt.Wait(1000), "new preempt episode after resume must trigger restore again");
+      Assert(Volatile.Read(ref restoreCalls) == 2, "must fire once for second episode");
+
+      DaemonScheduler.ClearPreBatchUserContext();
+    });
+
+    RunScenario(60, "User Lock when no agent batch is active does NOT trigger spurious restore", delegate () {
+      int restoreCalls = 0;
+      DaemonScheduler.OnPreemptRestoreCallback = delegate () { Interlocked.Increment(ref restoreCalls); };
+      Assert(!DaemonScheduler.HasActivePreBatchContext, "no active pre-batch context");
+      UserPreempt.TriggerPreempt("mouse");
+      Thread.Sleep(60);
+      Assert(Volatile.Read(ref restoreCalls) == 0, "must not restore when no agent batch is active");
+    });
+
     Console.WriteLine(string.Format("\nSUMMARY: {0} passed, {1} failed (total {2})", _passed, _failed, _passed + _failed));
     return _failed == 0 ? 0 : 1;
   }
