@@ -84,6 +84,9 @@ function Enter-CUScriptSession(
     if ($text -like '*ABORTED_BY_USER*' -or ($RepoRoot -and (Test-CUAborted $RepoRoot))) {
       throw 'ABORTED_BY_USER: emergency abort triggered while acquiring display lease'
     }
+    if ($text -like '*DAEMON_OUTDATED*') {
+      throw $text.Trim()
+    }
     if ($text -match '(?m)^leased\s+display=' -and $text -notlike '*ERROR:*' -and $text -notlike '*DISPLAY_LEASE_CONFLICT*') {
       $script:CU_LastLeaseRenew = Get-Date
       if ($WindowQuery) {
@@ -94,8 +97,12 @@ function Enter-CUScriptSession(
             Exit-CUScriptSession $RunnerPath $AgentId $Display
             throw 'ABORTED_BY_USER: emergency abort triggered during window handoff'
           }
+          if ($actOut -like '*DAEMON_OUTDATED*') {
+            Exit-CUScriptSession $RunnerPath $AgentId $Display
+            throw $actOut.Trim()
+          }
         } catch {
-          if ($_.Exception.Message -like '*ABORTED_BY_USER*') {
+          if ($_.Exception.Message -like '*ABORTED_BY_USER*' -or $_.Exception.Message -like '*DAEMON_OUTDATED*') {
             Exit-CUScriptSession $RunnerPath $AgentId $Display
             throw
           }
@@ -135,6 +142,9 @@ function Renew-CUScriptSession(
   }
   if ($text -like '*ABORTED_BY_USER*') {
     throw 'ABORTED_BY_USER: emergency abort triggered during lease renewal'
+  }
+  if ($text -like '*DAEMON_OUTDATED*') {
+    throw $text.Trim()
   }
   if ($text -like '*DISPLAY_LEASE_CONFLICT*') {
     throw "DISPLAY_LEASE_CONFLICT: lost display '$Display' lease during renewal ($text)"
@@ -201,6 +211,9 @@ function Invoke-CUBatch(
 
     if ($text -like '*ABORTED_BY_USER*' -or ($RepoRoot -and (Test-CUAborted $RepoRoot))) {
       throw 'ABORTED_BY_USER: emergency abort triggered by user'
+    }
+    if ($text -like '*DAEMON_OUTDATED*') {
+      throw $text.Trim()
     }
 
     $transient = ($text -match '(?m)^ERROR:.*(DAEMON_BUSY_TIMEOUT|DAEMON_READ_TIMEOUT|pipe is broken|broken pipe|cannot connect|client request read timeout)')
